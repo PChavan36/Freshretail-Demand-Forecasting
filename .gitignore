@@ -1,0 +1,18 @@
+# Secrets & local environment variables
+.env
+
+# Python virtual environment & cache
+.venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Raw and processed data files (too large for GitHub)
+data/
+*.parquet
+*.csv
+
+# OS & Editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
