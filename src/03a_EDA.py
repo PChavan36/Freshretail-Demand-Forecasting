@@ -51,3 +51,31 @@ query = text("""
 df = pd.read_sql(query,engine)
 df["Date_dt"]= pd.to_datetime(df["date_dt"])
 print("\nSample Data for EDA:\n", df.head(5))
+
+# 4. Missingness and Summary
+null_pct = (df.isnull().mean()*100).round(2).sort_values(ascending=False)
+print("\nTop missingness (%):\n",null_pct.head(10))
+
+# %%
+print(df.dtypes)
+
+num_cols = [
+    "sale_amount", "discount", "precpt", "avg_temperature", "avg_humidity",
+    "lag_1_sale", "lag_7_sale", "lag_14_sale",
+    "rollmean_7d_sale", "rollmean_14d_sale", "roll_std_7d_sale",
+    "lag_1_stockout_hrs", "roll_oos_days_7d",
+]
+
+num_cols = [c for c in num_cols if c in df.columns]
+
+# %%
+#5 Correlation heatmap (spearman captures )
+plt.figure(figsize=(12,8))
+corr = df[num_cols].corr(method = 'spearman')
+sns.heatmap(corr, annot=True, fmt=".2f", cmap = "coolwarm", center=0)
+plt.title("spearman Correlation heatmap :Demand,Lags,Weather and stockouts")
+plt.tight_layout()
+plt.savefig("Reports_EDA_Spearman.png",dpi =150)
+plt.show()
+
+#%%
