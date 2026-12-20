@@ -79,3 +79,37 @@ plt.savefig("Reports_EDA_Spearman.png",dpi =150)
 plt.show()
 
 #%%
+#6. Variance Inflation Factor (VIF)
+from statsmodels.stats.outliers_influence import variance_inflation_factor
+
+vif_features= [c for c in num_cols if c!="sale_amount"]
+x_vif = df[vif_features].dropna()
+if len(x_vif)>0:
+    vif_df = pd.DataFrame(
+        {
+            "feature": vif_features,
+            "VIF":[variance_inflation_factor(x_vif.values,i) for i in range(len(vif_features))],
+    
+        }).sort_values("VIF",ascending=False)
+    print("\nVIF (Multicollinearity check):\n",vif_df.round(2) )
+
+# %%
+#7. ADF,ACF,PACF for Total Sale and Daily aggregated time series
+from statsmodels.tsa.stattools import adfuller
+
+daily_sales = df.groupby("Date_dt")["sale_amount"].sum().sort_index().dropna()
+adf_stat, p_val, *_ = adfuller(daily_sales)
+print(f"ADF: {adf_stat:.2f}, p_value: {p_val:.4f}({'Stationary' if p_val <0.05 else 'Non-Stationary'})")
+
+# %%
+#8. ACF and PACF plots
+from statsmodels.graphics.tsaplots import plot_acf, plot_pacf
+fig, axes = plt.subplots(1,2, figsize=(12,4))
+plot_acf(daily_sales, ax=axes[0], lags=30)
+plot_pacf(daily_sales, ax=axes[1], lags=30, method='ywm')
+axes[0].set_title("ACF of Daily Sales")
+axes[1].set_title("PACF of Daily Sales")
+plt.tight_layout()
+plt.savefig("ACF_PACF_EDA_Reports.png",dpi =150)
+plt.show()
+
