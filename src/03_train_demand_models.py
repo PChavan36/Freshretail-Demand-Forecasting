@@ -20,7 +20,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.linear_model import Ridge
-from sklearn.metrics import mean_squared_error, mean_absolute_error
+from sklearn.metrics import mean_squared_error, mean_absolute_error, root_mean_squared_error
 
 # %%
 # Configuration and Database Connection
@@ -98,3 +98,228 @@ print(f"Loaded {len(df):,} rows x {df.shape[1]} cols in {time.time() - t_load:.1
 print(f"Date range: {df['date_dt'].min().date()} to {df['date_dt'].max().date()}")
 
 #%%
+# Part 2:
+# Feature Contract and 3 way split
+
+Target_col = "sale_amount"
+EXCLUDE_COLS = {Target_col,"stockout_hour_cnt","date_dt"}
+
+Candidate_CAT_COLS = ["store_id", "city_id", "product_id",
+    "management_group_id", "first_category_id", "second_category_id", "third_category_id",
+    "isodow", "is_weekend", "monthnum", "day_of_month", "holiday_flag", "activity_flag",]
+
+feature_cols = [c for c in df.columns if c not in EXCLUDE_COLS]
+cat_cols = [c for c in Candidate_CAT_COLS if c in feature_cols]
+num_cols = [c for c in feature_cols if c not in cat_cols]
+
+print(f"\n Total ML features: {len(feature_cols)}({len(num_cols)} numeric, {len(cat_cols)} categorical)")
+print("Numeric features:    ", num_cols)
+print("Categorical features:", cat_cols)
+
+#%%
+# Chronological 3 way split
+train_mask = df["date_dt"] < VAL_START
+val_mask = (df["date_dt"] >= VAL_START) & (df["date_dt"] < TEST_START)
+test_mask = df["date_dt"] >= TEST_START
+
+train_df = df.loc[train_mask].copy()
+val_df = df.loc[val_mask].copy()
+test_df = df.loc[test_mask].copy()
+
+# Keep only splitted dataset and delete combine dataset(df)
+del df
+
+# Checking of date leak in splits
+assert train_df["date_dt"].max() < val_df["date_dt"].min(), "Leakage: Train overlaps Val!"
+assert val_df["date_dt"].max() < test_df["date_dt"].min(), "Leakage: Val overlaps Test!"
+assert "stockout_hour_cnt" not in feature_cols, "Leakage: same-day stockout_hour_cnt in features!"
+
+y_train = train_df[Target_col].values
+y_val = val_df[Target_col].values
+y_test = test_df[Target_col].values
+
+print("\n--- Chronological Split Summary ---")
+for name, split_df in [("Train", train_df), ("Val  ", val_df), ("Test ", test_df)]:
+    print(
+        f"{name}: {len(split_df):>9,} rows | "
+        f"{split_df['date_dt'].min().date()} -> {split_df['date_dt'].max().date()} | "
+        f"avg sale_amount = {split_df[Target_col].mean():.4f}"
+    )
+
+#%%
+# Part 3: 
+# Model Evaluation
+def evaluation_model(name, y_true, y_pred):
+    y_pred = np.clip(y_pred,0.0, None) #To avoid negative forecast
+
+    mae = mean_absolute_error(y_true,y_pred)
+    rmse = root_mean_squared_error(y_true,y_pred)
+
+    wape = (np.abs(y_true-y_pred).sum() / (y_true).sum())*100
+    Bias = ((y_pred.sum() - y_true.sum())/y_true.sum()) * 100
+
+    dump_units = np.maximum(y_pred - y_true, 0).sum()
+    deact_units = np.maximum(y_true - y_pred,0).sum()
+    Total_Cost = (dump_units * DUMP_COST_PER_UNIT) + (deact_units * DEACTIVATION_COST_PER_UNIT)
+
+    return {
+        "Model": name,
+        "WAPE (%)": round(wape,2),
+        "Bias (%)" : round(Bias,2),
+        "MAE" : round(mae,2),
+        "RMSE" : round(rmse,2),
+        "Dump_units" : round(dump_units,1),
+        "deact_units" : round(deact_units,1),
+        "Total_Cost" : round(Total_Cost,1)
+    }
+
+# Store results of all models
+results = []
+test_preds = {}
+
+#%%
+# Model 1 : Seasonal Naive (Predict using last week's same-day sales: lag_7_sale)
+naive_pred = test_df["lag_7_sale"].fillna(0)
+results.append(evaluation_model("Seasonal_naive",y_test, naive_pred))
+test_preds["Seasonal_Naive"] = np.clip(naive_pred,0,None)
+
+print(pd.DataFrame(results))
+
+#%%
+# Model 2 : Ridge Regression: (Regularized Linear Baseline)
+print(f"\nTraining Model 2 : Ridge Regression")
+t0 = time.time()
+
+# Preprocessing : 
+preprocessor = ColumnTransformer(
+    transformers = [
+        ("num", Pipeline([("imputer", SimpleImputer(strategy="median")) , 
+                          ("Scaler",StandardScaler())]) , num_cols),
+        ("cat",OneHotEncoder(handle_unknown='ignore'),cat_cols),
+    ]
+)
+
+ridge_model = Pipeline([
+    ("prep", preprocessor),
+    ("model",Ridge(alpha=10.0,solver = 'lsqr',random_state=42))
+]
+)
+
+# Model Training and Testing
+ridge_model.fit(train_df[feature_cols], y_train)
+ridge_pred = ridge_model.predict(test_df[feature_cols])
+
+print(f"Ridge finished in {time.time()-t0:.1f}s")
+results.append(evaluation_model("Ridge_L2",y_test,ridge_pred))
+test_preds["Ridge_L2"]= np.clip(ridge_pred, 0, None)
+
+print(pd.DataFrame(results))
+
+#%%
+# Model 3 : Lightgbm RMSE
+
+for col in cat_cols:
+    train_df[col] = train_df[col].astype("category")
+    test_df[col] = test_df[col].astype("category")
+    val_df[col] = val_df[col].astype("category")
+
+print(f"\nTraining Model 3 : Lightgbm(RMSE)...")
+t0= time.time()
+
+lgbm_rmse = lgb.LGBMRegressor(
+    objective="regression",     # Standard RMSE loss
+    n_estimators=1500,          # Max trees
+    learning_rate=0.05,         # Residual correction rate
+    num_leaves=64,              # Max  no. of end leaves per tree 
+    subsample = 0.8,            # Use 80% of rows per tree (reduce over-fitting)
+    colsample_bytree= 0.8,      # Use 80% of features per tree  
+    random_state=42,            # Fix randomness for reproducible result
+    n_jobs=-1,                   # use all CPU cores
+    verbose = -1,                # Keep terminal output clean (less unwanted logs)
+)
+
+lgbm_rmse.fit(
+    train_df[feature_cols],y_train,
+    eval_set = [(val_df[feature_cols],y_val)],
+    callbacks=[lgb.early_stopping(stopping_rounds=50, verbose=False)],
+)
+
+lgbm_rmse_pred = lgbm_rmse.predict(test_df[feature_cols])
+print(f"Lgbm_rmse finished in time:{time.time()-t0}s, (best_iteration:{lgbm_rmse.best_iteration_})")
+
+results.append(evaluation_model("lgbm_rmse",y_test,lgbm_rmse_pred))
+test_preds["LGBM_RMSE"] = np.clip(lgbm_rmse_pred,0,None)
+
+#%%
+# Model 4 : Lightgbm Tweedie(For Zero - inflated sales dataset)
+
+for col in cat_cols:
+    train_df[col] = train_df[col].astype("category")
+    test_df[col] = test_df[col].astype("category")
+    val_df[col] = val_df[col].astype("category")
+
+print(f"\nTraining Model 4 : Lightgbm(Tweedie)...")
+t0= time.time()
+
+lgbm_tweedie = lgb.LGBMRegressor(
+    objective="tweedie",
+    tweedie_variance_power = 1.3, # 1.0 - Poisson, 2.0 - Gamma, 1.1~1.5 - Retail sales    
+    n_estimators=1500,          # Max trees
+    learning_rate=0.05,         # Residual correction rate
+    num_leaves=64,              # Max  no. of end leaves per tree 
+    subsample = 0.8,            # Use 80% of rows per tree (reduce over-fitting)
+    colsample_bytree= 0.8,      # Use 80% of features per tree  
+    random_state=42,            # Fix randomness for reproducible result
+    n_jobs=-1,                   # use all CPU cores
+    verbose = -1,                # Keep terminal output clean (less unwanted logs)
+)
+
+lgbm_tweedie.fit(
+    train_df[feature_cols],y_train,
+    eval_set = [(val_df[feature_cols],y_val)],
+    callbacks=[lgb.early_stopping(stopping_rounds=50, verbose=False)],
+)
+
+lgbm_tweedie_pred = lgbm_tweedie.predict(test_df[feature_cols])
+print(f"Lgbm_tweedie finished in time:{time.time()-t0}s, (best_iteration:{lgbm_tweedie.best_iteration_})")
+
+results.append(evaluation_model("lgbm_tweedie",y_test,lgbm_tweedie_pred))
+test_preds["LGBM_tweedie"] = np.clip(lgbm_tweedie_pred,0,None)
+
+print(pd.DataFrame(results))
+#%%
+# Model 5 : Catboost Regressor
+print(f"\n Training Model 5 : Catboost (RMSE)")
+t0 = time.time()
+
+for col in cat_cols:
+    train_df[col] = train_df[col].astype(int)
+    val_df[col] = val_df[col].astype(int)
+    test_df[col] = test_df[col].astype(int)
+
+cat_model = CatBoostRegressor(
+    loss_function="RMSE",           # Standard RMSE objective (same as LGBM_RMSE)
+    iterations=1000,                # Max tress
+    learning_rate=0.08,             # slight faster step size for cpu speed
+    depth=6,                        # Symmetric tree depth(6 level = 64 leaves)
+    random_seed=42,
+    thread_count=-1,                  # Use all the cpu cores
+    verbose=100,                    # Print progress everyt 100 trees running
+)
+
+cat_model.fit(
+    train_df[feature_cols], y_train,
+    cat_features=cat_cols,
+    eval_set=(val_df[feature_cols],y_val),early_stopping_rounds=50,
+)
+
+cat_pred = cat_model.predict(test_df[feature_cols])
+print(f"CatBoost finished in {time.time() - t0:.1f}s (best iteration: {cat_model.get_best_iteration()})")
+
+results.append(evaluation_model("cat_model", y_test, cat_pred))
+test_preds["Catboost_RMSE"]= np.clip(cat_pred,0, None)
+
+print(f"\n=== Final Model ===")
+leaderboard = pd.DataFrame(results).sort_values("Total_Cost")
+print(leaderboard.to_string(index=False))
+# %%
