@@ -304,8 +304,10 @@ cat_model = CatBoostRegressor(
     depth=6,                        # Symmetric tree depth(6 level = 64 leaves)
     random_seed=42,
     thread_count=-1,                  # Use all the cpu cores
-    verbose=100,                    # Print progress everyt 100 trees running
+    verbose=100,               # Print progress everyt 100 trees running
+    max_ctr_complexity=1
 )
+
 
 cat_model.fit(
     train_df[feature_cols], y_train,
