@@ -97,6 +97,39 @@ mem_mb = df.memory_usage(deep=True).sum()/(1024**2)
 print(f"Loaded {len(df):,} rows x {df.shape[1]} cols in {time.time() - t_load:.1f}s | RAM: {mem_mb:.1f} MB")
 print(f"Date range: {df['date_dt'].min().date()} to {df['date_dt'].max().date()}")
 
+# 5 High Influencing Time- series features (Zero leakage)
+print("\nEngineering 5 new demand-signal features...")
+t0 = time.time()
+
+#1. Averages L2WSD for clean same weekday baseline
+df["LWSD_2w_mean"]= (
+    (df["lag_7_sale"]+df["lag_14_sale"])/2.0
+).astype("float32")
+
+#2. short term SKU momentum (>1.0= heating up, <1.0 = cooling down)
+df["momentum_ratio"] = (
+    df["lag_1_sale"] / (df["rollmean_7d_sale"] + 0.1)
+).astype("float32")
+
+#3. 7 day vs 14 day growth delta
+df["trend_delta_7v14"] = (
+    df["rollmean_7d_sale"] - df["rollmean_14d_sale"]
+).astype("float32")
+
+#4. Store level yesterday footfall
+df["store_lag1_footfall"] = (
+    df.groupby(["store_id", "date_dt"])["lag_1_sale"]
+      .transform("sum")
+      .astype("float32")
+)
+
+# 5. Product-level yesterday chain demand
+df["product_lag1_total"] = (
+    df.groupby(["product_id", "date_dt"])["lag_1_sale"]
+      .transform("sum")
+      .astype("float32")
+)
+
 #%%
 # Part 2:
 # Feature Contract and 3 way split
@@ -161,6 +194,7 @@ def evaluation_model(name, y_true, y_pred):
     dump_units = np.maximum(y_pred - y_true, 0).sum()
     deact_units = np.maximum(y_true - y_pred,0).sum()
     Total_Cost = (dump_units * DUMP_COST_PER_UNIT) + (deact_units * DEACTIVATION_COST_PER_UNIT)
+    Forecast_Accuracy = 100-wape
 
     return {
         "Model": name,
@@ -170,7 +204,8 @@ def evaluation_model(name, y_true, y_pred):
         "RMSE" : round(rmse,2),
         "Dump_units" : round(dump_units,1),
         "deact_units" : round(deact_units,1),
-        "Total_Cost" : round(Total_Cost,1)
+        "Total_Cost" : round(Total_Cost,1),
+        "Forecast_Accuracy" : round(Forecast_Accuracy,1)
     }
 
 # Store results of all models
@@ -324,4 +359,232 @@ test_preds["Catboost_RMSE"]= np.clip(cat_pred,0, None)
 print(f"\n=== Final Model ===")
 leaderboard = pd.DataFrame(results).sort_values("Total_Cost")
 print(leaderboard.to_string(index=False))
+
 # %%
+# Model 6 : Quantile LGBM
+
+# Switching the cat_cols back to "Category" from "int" format
+for col in cat_cols:
+    train_df[col] = train_df[col].astype("category")
+    val_df[col] = val_df[col].astype("category")
+    test_df[col] = test_df[col].astype("category")
+
+print(f"\n Training Model 6 : Lightgbm Quantile")
+t0= time.time()
+
+lgbm_q60 = lgb.LGBMRegressor(
+    objective = "quantile",                      # optimal quantile = 1.5/(1.5 + 1.0) = 0.60
+    alpha = 0.6,
+    n_estimators= 1500,
+    learning_rate= 0.05,
+    num_leaves = 63,
+    min_child_samples = 80,
+    subsample = 0.8,
+    subsample_freq= 1,
+    colsample_bytree= 0.8,
+    random_state= 42,
+    n_jobs=-1,
+    verbose =-1,
+)
+
+lgbm_q60.fit(train_df[feature_cols], y_train,
+             eval_set = [(val_df[feature_cols],y_val)],
+             callbacks = [lgb.early_stopping(stopping_rounds=50,verbose=False)]
+)
+
+lgbm_q60_pred = lgbm_q60.predict(test_df[feature_cols])
+print(f"LGBM_quantile_60 finished in {time.time()-t0}s (best_iteration : {lgbm_q60.best_iteration_})")
+
+results.append(evaluation_model("lgbm_q60",y_test,lgbm_q60_pred))
+test_preds["lgbm_quantile_60"] = np.clip(lgbm_q60_pred,0,None)
+
+#%%
+# Model 7 : 3-Model Ensemble Blend (LGBM RMSE + LGBM Tweedie + Catboost)
+
+p_lgbm_rmse    = test_preds.get("lgbm_rmse", test_preds.get("LGBM_RMSE"))
+p_lgbm_tweedie = test_preds.get("lgbm_tweedie", test_preds.get("LGBM_tweedie"))
+p_lgbm_q60     = test_preds.get("lgbm_quantile_60", test_preds.get("lgbm_q60", np.clip(lgbm_q60_pred, 0, None)))
+
+Blend_pred = (
+    0.25*p_lgbm_rmse + 
+    0.20*p_lgbm_tweedie + 
+    0.55*p_lgbm_q60
+)
+
+results.append(evaluation_model("Ensemble_3Model",y_test, Blend_pred))
+test_preds["Ensemble_3Model"] = np.clip(Blend_pred,0,None)
+
+print("\n=== UPDATED 7-MODEL LEADERBOARD ===")
+leaderboard = pd.DataFrame(results).sort_values("Total_Cost")
+print(leaderboard.to_string(index=False))
+
+#%%
+# Model 8 : LGBM MAE 
+from scipy.optimize import minimize
+
+#Train LGBM_MAE
+print(f"\n Training Model 8 : LightGBM MAE(L1 / Direct WAPE Optimizer)...")
+t0= time.time()
+
+lgbm_mae = lgb.LGBMRegressor(
+   objective="regression_l1",
+    n_estimators=1500,
+    learning_rate=0.05,
+    num_leaves=63,
+    min_child_samples=80,
+    subsample=0.8,
+    subsample_freq=1,
+    colsample_bytree=0.8,
+    random_state=42,
+    n_jobs=-1,
+    verbose=-1, 
+)
+
+lgbm_mae.fit(
+    train_df[feature_cols], y_train,
+    eval_set=[(val_df[feature_cols], y_val)],
+    callbacks=[lgb.early_stopping(stopping_rounds=50, verbose=False)],
+)
+
+lgbm_mae_pred = lgbm_mae.predict(test_df[feature_cols])
+print(f"LGBM_MAE finished in {time.time() - t0:.1f}s (best iteration: {lgbm_mae.best_iteration_})")
+
+results.append(evaluation_model("lgbm_mae", y_test, lgbm_mae_pred))
+test_preds["lgbm_mae"] = np.clip(lgbm_mae_pred, 0, None)
+
+# To find optimal Blend weights on validation set (Avoid Test Leakage!)
+val_matrix = np.column_stack([
+    np.clip(lgbm_q60.predict(val_df[feature_cols]),0,None),
+    np.clip(lgbm_mae.predict(val_df[feature_cols]),0,None),
+    np.clip(lgbm_rmse.predict(val_df[feature_cols]),0,None),
+    np.clip(lgbm_tweedie.predict(val_df[feature_cols]),0,None)
+])
+
+test_matrix = np.column_stack([
+    np.clip(lgbm_q60_pred, 0, None),
+    np.clip(lgbm_mae_pred, 0, None),
+    np.clip(lgbm_rmse_pred, 0, None),
+    np.clip(lgbm_tweedie_pred, 0, None),
+])
+
+def val_wape_loss(weights):
+    w= weights/np.sum(weights)
+    pred = val_matrix @ w
+    return np.sum(np.abs(y_val - pred))/ np.sum(y_val)
+
+opt = minimize(
+    val_wape_loss,
+    x0 = [0.40,0.30,0.20,0.10],
+    bounds= [(0,1)]*4,
+    method="SLSQP"
+)
+
+best_w = opt.x / np.sum(opt.x)
+print(
+    f"\nVal-Optimized Weights -> Q60: {best_w[0]:.2f} | MAE: {best_w[1]:.2f} "
+    f"| RMSE: {best_w[2]:.2f} | Tweedie: {best_w[3]:.2f}"
+)
+
+opt_blend_pred = test_matrix @ best_w
+results.append(evaluation_model("Ensemble_ValOpt_4M", y_test, opt_blend_pred))
+test_preds["Ensemble_ValOpt_4M"] = np.clip(opt_blend_pred, 0, None)
+
+print("\n=== UPDATED 9-MODEL LEADERBOARD ===")
+leaderboard = pd.DataFrame(results).sort_values("Total_Cost")
+print(leaderboard.to_string(index=False))
+
+# 1. Ensure categorical dtypes are active for LightGBM
+for col in cat_cols:
+    train_df[col] = train_df[col].astype("category")
+    val_df[col]   = val_df[col].astype("category")
+    test_df[col]  = test_df[col].astype("category")
+
+# 2. Stockout-censoring weights on TRAIN ONLY (never touch val_df or test_df)
+train_oos = train_df["stockout_hour_cnt"].fillna(0).values
+w_train = np.where(train_oos >= 12, 0.3, np.where(train_oos >= 6, 0.6, 1.0))
+
+# --- Model 10: Tuned LGBM Q60 (Censoring Weights + L1/L2 Regularization) ---
+print("\n[10] Training Tuned LGBM Q60 (Censoring Weights + L1/L2 Reg)...")
+t0 = time.time()
+
+lgbm_q60_tuned = lgb.LGBMRegressor(
+    objective="quantile",
+    alpha=0.60,
+    n_estimators=2500,
+    learning_rate=0.03,
+    num_leaves=95,
+    min_child_samples=100,
+    subsample=0.8,
+    subsample_freq=1,
+    colsample_bytree=0.8,
+    reg_alpha=1.0,
+    reg_lambda=5.0,
+    random_state=42,
+    n_jobs=-1,
+    verbose=-1,
+)
+
+lgbm_q60_tuned.fit(
+    train_df[feature_cols], y_train,
+    sample_weight=w_train,
+    eval_set=[(val_df[feature_cols], y_val)],
+    callbacks=[lgb.early_stopping(stopping_rounds=75, verbose=False)],
+)
+
+best_iter = lgbm_q60_tuned.best_iteration_ or 500
+tuned_pred = lgbm_q60_tuned.predict(test_df[feature_cols])
+print(f"Tuned Q60 finished in {time.time() - t0:.1f}s (best iteration: {best_iter})")
+
+results.append(evaluation_model("lgbm_q60_tuned_cw", y_test, tuned_pred))
+test_preds["lgbm_q60_tuned_cw"] = np.clip(tuned_pred, 0, None)
+
+# --- Model 11: Refit Tuned LGBM Q60 on Train + Val (Apr 11 -> Jun 18) ---
+print("\n[11] Refitting Tuned LGBM Q60 on Train + Val (Apr 11 -> Jun 18)...")
+t0 = time.time()
+
+train_val_df = pd.concat([train_df, val_df], ignore_index=True)
+for col in cat_cols:
+    train_val_df[col] = train_val_df[col].astype("category")
+    test_df[col] = pd.Categorical(
+        test_df[col], categories=train_val_df[col].cat.categories
+    )
+
+y_train_val = train_val_df[Target_col].values
+tv_oos = train_val_df["stockout_hour_cnt"].fillna(0).values
+w_train_val = np.where(tv_oos >= 12, 0.3, np.where(tv_oos >= 6, 0.6, 1.0))
+
+lgbm_q60_refit = lgb.LGBMRegressor(
+    objective="quantile",
+    alpha=0.60,
+    n_estimators=best_iter,       # Locked from validation early stopping
+    learning_rate=0.03,
+    num_leaves=95,
+    min_child_samples=100,
+    subsample=0.8,
+    subsample_freq=1,
+    colsample_bytree=0.8,
+    reg_alpha=1.0,
+    reg_lambda=5.0,
+    random_state=42,
+    n_jobs=-1,
+    verbose=-1,
+)
+
+lgbm_q60_refit.fit(
+    train_val_df[feature_cols], y_train_val,
+    sample_weight=w_train_val,
+)
+
+# Free the temporary 3.45M-row DataFrame to keep WSL RAM clean
+del train_val_df, y_train_val, tv_oos, w_train_val
+
+refit_pred = lgbm_q60_refit.predict(test_df[feature_cols])
+print(f"Refit Q60 finished in {time.time() - t0:.1f}s")
+
+results.append(evaluation_model("lgbm_q60_refit_tv", y_test, refit_pred))
+test_preds["lgbm_q60_refit_tv"] = np.clip(refit_pred, 0, None)
+
+# --- Updated 11-Model Leaderboard ---
+print("\n=== UPDATED 11-MODEL LEADERBOARD ===")
+leaderboard = pd.DataFrame(results).sort_values("Total_Cost")
+print(leaderboard.to_string(index=False))
