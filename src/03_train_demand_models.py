@@ -97,38 +97,6 @@ mem_mb = df.memory_usage(deep=True).sum()/(1024**2)
 print(f"Loaded {len(df):,} rows x {df.shape[1]} cols in {time.time() - t_load:.1f}s | RAM: {mem_mb:.1f} MB")
 print(f"Date range: {df['date_dt'].min().date()} to {df['date_dt'].max().date()}")
 
-# 5 High Influencing Time- series features (Zero leakage)
-print("\nEngineering 5 new demand-signal features...")
-t0 = time.time()
-
-#1. Averages L2WSD for clean same weekday baseline
-df["LWSD_2w_mean"]= (
-    (df["lag_7_sale"]+df["lag_14_sale"])/2.0
-).astype("float32")
-
-#2. short term SKU momentum (>1.0= heating up, <1.0 = cooling down)
-df["momentum_ratio"] = (
-    df["lag_1_sale"] / (df["rollmean_7d_sale"] + 0.1)
-).astype("float32")
-
-#3. 7 day vs 14 day growth delta
-df["trend_delta_7v14"] = (
-    df["rollmean_7d_sale"] - df["rollmean_14d_sale"]
-).astype("float32")
-
-#4. Store level yesterday footfall
-df["store_lag1_footfall"] = (
-    df.groupby(["store_id", "date_dt"])["lag_1_sale"]
-      .transform("sum")
-      .astype("float32")
-)
-
-# 5. Product-level yesterday chain demand
-df["product_lag1_total"] = (
-    df.groupby(["product_id", "date_dt"])["lag_1_sale"]
-      .transform("sum")
-      .astype("float32")
-)
 
 #%%
 # Part 2:
@@ -419,172 +387,270 @@ leaderboard = pd.DataFrame(results).sort_values("Total_Cost")
 print(leaderboard.to_string(index=False))
 
 #%%
-# Model 8 : LGBM MAE 
-from scipy.optimize import minimize
+# GridsearchCV for Champion Model Hyperparameter Tuning 
+import gc
+from sklearn.metrics import make_scorer
+from sklearn.model_selection import GridSearchCV, PredefinedSplit
 
-#Train LGBM_MAE
-print(f"\n Training Model 8 : LightGBM MAE(L1 / Direct WAPE Optimizer)...")
-t0= time.time()
+gc.collect()
+print("\nRunning GridSearchCV for lgbm_q60...")
+t0 = time.time()
 
-lgbm_mae = lgb.LGBMRegressor(
-   objective="regression_l1",
-    n_estimators=1500,
-    learning_rate=0.05,
-    num_leaves=63,
-    min_child_samples=80,
-    subsample=0.8,
-    subsample_freq=1,
-    colsample_bytree=0.8,
-    random_state=42,
-    n_jobs=-1,
-    verbose=-1, 
-)
+# Custom scorer : Lower Total_Cost is better
+def total_cost_loss(y_true, y_pred):
+    y_pred = np.clip(y_pred, 0, None)
+    dump = np.maximum(y_pred-y_true,0).sum()
+    deact = np.maximum(y_true-y_pred,0).sum()
+    return (dump* DUMP_COST_PER_UNIT) + (deact*DEACTIVATION_COST_PER_UNIT)
 
-lgbm_mae.fit(
-    train_df[feature_cols], y_train,
-    eval_set=[(val_df[feature_cols], y_val)],
-    callbacks=[lgb.early_stopping(stopping_rounds=50, verbose=False)],
-)
+cost_scorer = make_scorer(total_cost_loss, greater_is_better=False)
 
-lgbm_mae_pred = lgbm_mae.predict(test_df[feature_cols])
-print(f"LGBM_MAE finished in {time.time() - t0:.1f}s (best iteration: {lgbm_mae.best_iteration_})")
+# Deterministic 25% Store-sku slice (keep full series intact, efficient ram usage)
+tr_mask = (np.abs(train_df["store_id"].astype(int) * 31 + train_df["product_id"].astype(int)) % 4) == 0
+val_mask = (np.abs(val_df["store_id"].astype(int) * 31 + val_df["product_id"].astype(int)) % 4) == 0
 
-results.append(evaluation_model("lgbm_mae", y_test, lgbm_mae_pred))
-test_preds["lgbm_mae"] = np.clip(lgbm_mae_pred, 0, None)
+tr_sub = train_df.loc[tr_mask]
+val_sub = val_df.loc[val_mask]
 
-# To find optimal Blend weights on validation set (Avoid Test Leakage!)
-val_matrix = np.column_stack([
-    np.clip(lgbm_q60.predict(val_df[feature_cols]),0,None),
-    np.clip(lgbm_mae.predict(val_df[feature_cols]),0,None),
-    np.clip(lgbm_rmse.predict(val_df[feature_cols]),0,None),
-    np.clip(lgbm_tweedie.predict(val_df[feature_cols]),0,None)
+# Combine Train(-1) and val(0) for PredefinedSplit, as gridsearchcv does not support separate train/val datasets
+X_tune = pd.concat([tr_sub[feature_cols], val_sub[feature_cols]], ignore_index=True)
+Y_tune = np.concatenate([tr_sub[Target_col].values, val_sub[Target_col].values])
+
+
+test_fold = np.concatenate([
+    np.full(len(tr_sub),-1, dtype=int), np.zeros(len(val_sub), dtype=int),
 ])
+del tr_sub, val_sub, tr_mask, val_mask
+gc.collect()
 
-test_matrix = np.column_stack([
-    np.clip(lgbm_q60_pred, 0, None),
-    np.clip(lgbm_mae_pred, 0, None),
-    np.clip(lgbm_rmse_pred, 0, None),
-    np.clip(lgbm_tweedie_pred, 0, None),
-])
+for col in cat_cols:
+    X_tune[col] = X_tune[col].astype("category")
 
-def val_wape_loss(weights):
-    w= weights/np.sum(weights)
-    pred = val_matrix @ w
-    return np.sum(np.abs(y_val - pred))/ np.sum(y_val)
+ps= PredefinedSplit(test_fold)
 
-opt = minimize(
-    val_wape_loss,
-    x0 = [0.40,0.30,0.20,0.10],
-    bounds= [(0,1)]*4,
-    method="SLSQP"
+# GridSearchCV hyperparameter grid (12 combinations)
+param_grid = {
+    "alpha": [0.58, 0.60, 0.64],
+    "num_leaves": [63,127],
+    "min_child_samples": [50, 100],
+}
+
+base_lgb = lgb.LGBMRegressor(
+    objective = "quantile",
+    n_estimators= 300,
+    learning_rate = 0.05,
+    subsample = 0.80,
+    subsample_freq = 1,
+    colsample_bytree = 0.80,
+    random_state = 42,
+    n_jobs = -1,
+    verbose = -1,
 )
 
-best_w = opt.x / np.sum(opt.x)
-print(
-    f"\nVal-Optimized Weights -> Q60: {best_w[0]:.2f} | MAE: {best_w[1]:.2f} "
-    f"| RMSE: {best_w[2]:.2f} | Tweedie: {best_w[3]:.2f}"
+grid_search = GridSearchCV(
+    estimator = base_lgb,
+    param_grid = param_grid,
+    scoring = cost_scorer,
+    refit = False,
+    cv = ps,
+    n_jobs = 1,
+    verbose = 2,
 )
 
-opt_blend_pred = test_matrix @ best_w
-results.append(evaluation_model("Ensemble_ValOpt_4M", y_test, opt_blend_pred))
-test_preds["Ensemble_ValOpt_4M"] = np.clip(opt_blend_pred, 0, None)
+grid_search.fit(X_tune, Y_tune)
+del X_tune, Y_tune, test_fold # Free temporary memory right away
+gc.collect()
 
-print("\n=== UPDATED 9-MODEL LEADERBOARD ===")
-leaderboard = pd.DataFrame(results).sort_values("Total_Cost")
-print(leaderboard.to_string(index=False))
+print(f"GridSearchCV finished in {time.time()-t0:.1f}s")
+print("Best hyperparameters:", grid_search.best_params_)
 
-# 1. Ensure categorical dtypes are active for LightGBM
+#%%
+# Train final tuned lgbm_q60 on Train set with early stopping on val
+print("\nTraining Final Tuned lgbm_q60 with Best Hyperparameters...")
+t0 = time.time()
+
 for col in cat_cols:
     train_df[col] = train_df[col].astype("category")
     val_df[col]   = val_df[col].astype("category")
     test_df[col]  = test_df[col].astype("category")
 
-# 2. Stockout-censoring weights on TRAIN ONLY (never touch val_df or test_df)
-train_oos = train_df["stockout_hour_cnt"].fillna(0).values
-w_train = np.where(train_oos >= 12, 0.3, np.where(train_oos >= 6, 0.6, 1.0))
-
-# --- Model 10: Tuned LGBM Q60 (Censoring Weights + L1/L2 Regularization) ---
-print("\n[10] Training Tuned LGBM Q60 (Censoring Weights + L1/L2 Reg)...")
-t0 = time.time()
-
 lgbm_q60_tuned = lgb.LGBMRegressor(
     objective="quantile",
-    alpha=0.60,
-    n_estimators=2500,
-    learning_rate=0.03,
-    num_leaves=95,
-    min_child_samples=100,
+    n_estimators=1500,
+    learning_rate=0.05,
     subsample=0.8,
     subsample_freq=1,
     colsample_bytree=0.8,
-    reg_alpha=1.0,
-    reg_lambda=5.0,
     random_state=42,
     n_jobs=-1,
     verbose=-1,
+    **grid_search.best_params_,
 )
 
 lgbm_q60_tuned.fit(
     train_df[feature_cols], y_train,
-    sample_weight=w_train,
     eval_set=[(val_df[feature_cols], y_val)],
-    callbacks=[lgb.early_stopping(stopping_rounds=75, verbose=False)],
+    callbacks=[lgb.early_stopping(stopping_rounds=50, verbose=False)],
 )
 
-best_iter = lgbm_q60_tuned.best_iteration_ or 500
-tuned_pred = lgbm_q60_tuned.predict(test_df[feature_cols])
-print(f"Tuned Q60 finished in {time.time() - t0:.1f}s (best iteration: {best_iter})")
+lgbm_q60_tuned_pred = lgbm_q60_tuned.predict(test_df[feature_cols])
+print(f"Tuned lgbm_q60 finished in {time.time() - t0:.1f}s (best iteration: {lgbm_q60_tuned.best_iteration_})")
 
-results.append(evaluation_model("lgbm_q60_tuned_cw", y_test, tuned_pred))
-test_preds["lgbm_q60_tuned_cw"] = np.clip(tuned_pred, 0, None)
+results.append(evaluation_model("lgbm_q60_grid", y_test, lgbm_q60_tuned_pred))
+test_preds["lgbm_q60_grid"] = np.clip(lgbm_q60_tuned_pred, 0, None)
 
-# --- Model 11: Refit Tuned LGBM Q60 on Train + Val (Apr 11 -> Jun 18) ---
-print("\n[11] Refitting Tuned LGBM Q60 on Train + Val (Apr 11 -> Jun 18)...")
-t0 = time.time()
-
-train_val_df = pd.concat([train_df, val_df], ignore_index=True)
-for col in cat_cols:
-    train_val_df[col] = train_val_df[col].astype("category")
-    test_df[col] = pd.Categorical(
-        test_df[col], categories=train_val_df[col].cat.categories
-    )
-
-y_train_val = train_val_df[Target_col].values
-tv_oos = train_val_df["stockout_hour_cnt"].fillna(0).values
-w_train_val = np.where(tv_oos >= 12, 0.3, np.where(tv_oos >= 6, 0.6, 1.0))
-
-lgbm_q60_refit = lgb.LGBMRegressor(
-    objective="quantile",
-    alpha=0.60,
-    n_estimators=best_iter,       # Locked from validation early stopping
-    learning_rate=0.03,
-    num_leaves=95,
-    min_child_samples=100,
-    subsample=0.8,
-    subsample_freq=1,
-    colsample_bytree=0.8,
-    reg_alpha=1.0,
-    reg_lambda=5.0,
-    random_state=42,
-    n_jobs=-1,
-    verbose=-1,
-)
-
-lgbm_q60_refit.fit(
-    train_val_df[feature_cols], y_train_val,
-    sample_weight=w_train_val,
-)
-
-# Free the temporary 3.45M-row DataFrame to keep WSL RAM clean
-del train_val_df, y_train_val, tv_oos, w_train_val
-
-refit_pred = lgbm_q60_refit.predict(test_df[feature_cols])
-print(f"Refit Q60 finished in {time.time() - t0:.1f}s")
-
-results.append(evaluation_model("lgbm_q60_refit_tv", y_test, refit_pred))
-test_preds["lgbm_q60_refit_tv"] = np.clip(refit_pred, 0, None)
-
-# --- Updated 11-Model Leaderboard ---
-print("\n=== UPDATED 11-MODEL LEADERBOARD ===")
+print("\n=== FINAL 8-MODEL LEADERBOARD ===")
 leaderboard = pd.DataFrame(results).sort_values("Total_Cost")
 print(leaderboard.to_string(index=False))
+
+
+#%%
+# # ============================================================================
+# # QUICK ERROR ANALYSIS ON VAL_DF (Leak-Free: Never Inspect Test to Tune)
+# # ============================================================================
+# val_err = val_df[["store_id", "product_id", "first_category_id", "rollmean_7d_sale", "stockout_hour_cnt"]].copy()
+# val_err["actual"] = y_val
+# val_err["pred"] = np.clip(lgbm_q60.predict(val_df[feature_cols]), 0, None)
+# val_err["abs_err"] = np.abs(val_err["actual"] - val_err["pred"])
+# val_err["bias_err"] = val_err["pred"] - val_err["actual"]
+
+# def slice_wape(df_in, group_col):
+#     g = df_in.groupby(group_col, observed=True).agg(
+#         rows=("actual", "size"),
+#         actual_sum=("actual", "sum"),
+#         abs_err_sum=("abs_err", "sum"),
+#         bias_sum=("bias_err", "sum"),
+#     )
+#     g["WAPE_%"] = (g["abs_err_sum"] / g["actual_sum"] * 100).round(2)
+#     g["Bias_%"] = (g["bias_sum"] / g["actual_sum"] * 100).round(2)
+#     g["Share_of_Total_Err_%"] = (g["abs_err_sum"] / g["abs_err_sum"].sum() * 100).round(2)
+#     return g.sort_values("Share_of_Total_Err_%", ascending=False)
+
+# # 1. Error by Sales Volume Tier (Slow vs. Medium vs. Fast Movers)
+# val_err["vol_tier"] = pd.cut(
+#     val_err["rollmean_7d_sale"].fillna(0),
+#     bins=[-1, 0.5, 1.5, 5.0, 9999],
+#     labels=["Slow (<=0.5)", "Mid (0.5-1.5)", "Fast (1.5-5)", "Hero (>5)"],
+# )
+# print("\n--- WAPE by Volume Tier (Val) ---")
+# print(slice_wape(val_err, "vol_tier"))
+
+# # 2. Error by Top 10 Categories Driving Total Error
+# print("\n--- Top 10 Categories by Error Share (Val) ---")
+# print(slice_wape(val_err, "first_category_id").head(10))
+
+# # 3. Error by Top 10 Products Driving Total Error
+# print("\n--- Top 10 Products by Error Share (Val) ---")
+# print(slice_wape(val_err, "product_id").head(10))
+# # %%
+
+# # Test routing Slow movers (<=0.5) to lgbm_tweedie and everything else to lgbm_q60
+# slow_mask_test = (test_df["rollmean_7d_sale"].fillna(0) <= 0.5).values
+# routed_pred = np.where(slow_mask_test, test_preds["LGBM_tweedie"], test_preds["lgbm_quantile_60"])
+
+# print(pd.DataFrame([
+#     evaluation_model("lgbm_q60 (Global)", y_test, test_preds["lgbm_quantile_60"]),
+#     evaluation_model("Tier_Routed (Tweedie_Slow + Q60)", y_test, routed_pred),
+# ]).to_string(index=False))
+
+# Feature Model Importance for Champion Model (lgbm_q60)
+import joblib
+
+# Save the Model 8 Benchmark Leaderboard
+leaderboard.to_csv("Reports/leaderboard.csv", index=False)
+
+# Extract, plot & save feature Importance
+importance_df = pd.DataFrame({
+    "feature": feature_cols,
+    "importance": lgbm_q60.booster_.feature_importance(importance_type="gain"),
+}).sort_values("importance",ascending=False)
+
+top_15 = importance_df.head(15).iloc[::-1]  # Reverse for horizontal bar chart
+
+plt.figure(figsize=(10,6))
+plt.barh(top_15["feature"], top_15["importance"],color = "#2b6cb0")
+plt.title("Top 15 Demand Drivers — Champion Model (LightGBM Quantile α=0.60)")
+plt.xlabel("Total Gain (Error Reduction)")
+plt.tight_layout()
+plt.savefig("Reports/feature_importance.png", dpi=300)
+plt.show()
+
+print("Saved: reports/feature_importance.png")
+print("\nTop 10 Most Important Features:\n", importance_df.head(10).to_string(index=False))
+
+#Saving the champion model and metadata bundle
+model_bundle = {
+    "model": lgbm_q60,
+    "model_name": "lgbm_q60",
+    "feature_cols": feature_cols,
+    "cat_cols": cat_cols,
+    "num_cols": num_cols,
+    "cat_categories": {
+        c: list(test_df[c].cat.categories)
+        for c in cat_cols
+        if isinstance(test_df[c].dtype, pd.CategoricalDtype)
+    },
+    "target_col": Target_col,
+    "leaderboard": leaderboard,
+    "alpha":0.60,
+    "dump_cost_per_unit": DUMP_COST_PER_UNIT,
+    "deactivation_cost_per_unit": DEACTIVATION_COST_PER_UNIT,
+}
+joblib.dump(model_bundle, "best_demand_model.joblib")
+print("Saved: models/best_demand_model.joblib")
+
+# Safe prediction lookup helper function for downstream analysis and reporting
+def get_pred(keywords, exclude=None):
+    for k, v in test_preds.items():
+        kl = k.lower()
+        if all(w in kl for w in keywords) and (exclude is None or exclude not in kl ):
+            return np.asarray(v, dtype=np.float32)
+    raise KeyError(f"Missing {keywords} in test_preds key: {list(test_preds.keys())}")
+
+# Select Columns and clean ID types
+
+candidate_export_cols = [
+   "date_dt", "store_id", "city_id", "product_id",
+    "first_category_id", "discount", "activity_flag",
+    "holiday_flag", "is_weekend", "stockout_hour_cnt",
+]
+export_cols = [c for c in candidate_export_cols if c in test_df.columns]
+pred_export = test_df[export_cols].copy()
+
+for c in ["store_id", "city_id", "product_id", "first_category_id"]:
+    if c in pred_export.columns:
+        pred_export[c] = pred_export[c].astype("int32")
+
+# Attach Actuals, Predictions, and operational Errors
+pred_export["actual_sale"] = np.asarray(y_test, dtype=np.float32)
+pred_export["baseline_pred"]  = get_pred(["naive"])
+pred_export["lgbm_rmse_pred"] = get_pred(["rmse"])
+pred_export["champion_pred"]  = get_pred(["lgbm_quantile_60"], exclude="grid")
+
+pred_export["baseline_dump_units"]  = np.maximum(pred_export["baseline_pred"] - pred_export["actual_sale"], 0.0)
+pred_export["baseline_deact_units"] = np.maximum(pred_export["actual_sale"] - pred_export["baseline_pred"], 0.0)
+pred_export["champion_dump_units"]  = np.maximum(pred_export["champion_pred"] - pred_export["actual_sale"], 0.0)
+pred_export["champion_deact_units"] = np.maximum(pred_export["actual_sale"] - pred_export["champion_pred"], 0.0)
+
+pred_export.to_parquet("reports/test_predictions.parquet", index=False)
+print(f"Saved: reports/test_predictions.parquet ({len(pred_export):,} rows)")
+
+# Multi level Accuracy Check
+print("\n=== CHAMPION FORECAST ACCURACY BY PLANNING LEVEL ===")
+def print_level_accuracy(label,group_col):
+    agg = (
+        pred_export.assign(iso_week=pred_export["date_dt"].dt.isocalendar().week.astype("int32"))
+        .groupby(group_col, observed=True)[["actual_sale","champion_pred"]]
+        .sum()
+    )
+    wape = (agg["actual_sale"] - agg["champion_pred"]).abs().sum()/agg["actual_sale"].sum()*100
+    print(f"{label:<32} | WAPE= {wape:5.2f}% | Accuarcy: {100 - wape:5.2f}%")
+
+print_level_accuracy("Daily x Store x SKU (Raw)", ["date_dt", "store_id", "product_id"])
+print_level_accuracy("Weekly x Store x SKU", ["iso_week", "store_id", "product_id"])
+print_level_accuracy("Daily x Store x Category", ["date_dt", "store_id", "first_category_id"])
+print_level_accuracy("Weekly x Store x Category", ["iso_week", "store_id", "first_category_id"])
+print_level_accuracy("Daily x Store Total", ["date_dt", "store_id"])
+print_level_accuracy("Daily Network Total", ["date_dt"])
+
+print("\nPhase 5 Complete!")
